@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Colab Playground Web</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #101318; color: #e8edf3; }
+    main { max-width: 1220px; margin: 0 auto; padding: 22px; }
+    h1 { font-size: 24px; margin: 0 0 6px; } h2 { font-size: 17px; margin: 0 0 10px; }
+    section { background: #151a22; border: 1px solid #293241; border-radius: 14px; padding: 14px; margin-top: 14px; }
+    button, input, select, textarea { border: 1px solid #354053; border-radius: 8px; padding: 7px 10px; background: #0f141b; color: #e8edf3; }
+    button { background: #2563eb; border-color: #2563eb; cursor: pointer; margin: 2px; }
+    button.danger { background: #b91c1c; border-color: #b91c1c; } button.secondary { background: #293241; border-color: #354053; }
+    input, select { margin: 2px; } label { display: inline-block; margin: 4px 8px 4px 0; color: #aab5c5; font-size: 13px; }
+    .card { background: #101720; border: 1px solid #283243; border-radius: 12px; padding: 12px; margin: 9px 0; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .muted { color: #97a3b4; font-size: 13px; } .ok { color: #4ade80; } .warn { color: #facc15; } .bad { color: #f87171; }
+    pre { overflow: auto; white-space: pre-wrap; background: #0b1017; padding: 10px; border-radius: 8px; max-height: 280px; }
+    details { margin-top: 8px; } summary { cursor: pointer; color: #93c5fd; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 12px; }
+  </style>
+</head>
+<body><main>
+  <h1>Colab Playground Web</h1>
+  <div class="muted" id="health">加载中…</div>
+
+  <section><h2>环境与默认策略</h2>
+    <button onclick="probe()">检查环境</button><button onclick="installCli()">安装 Colab CLI</button><button onclick="editDefaults()">编辑默认策略</button><button onclick="checkUpdate()">检查更新</button>
+    <pre id="environment" class="muted">尚未检查</pre>
+  </section>
+
+  <section><h2>账号</h2>
+    <button onclick="beginLogin()">添加 Google 账号</button><button onclick="adoptAccount()">收养当前 CLI 登录</button>
+    <div id="accounts"></div>
+  </section>
+
+  <section><h2>用量</h2><button onclick="refreshUsage()">刷新用量</button><button onclick="guardPoll()">执行一次费用守护</button><div id="usage"></div></section>
+
+  <section><h2>创建运行时</h2>
+    <div class="row">
+      <label>名称 <input id="new-name" placeholder="自动生成"></label>
+      <label>硬件 <select id="new-accelerator"><option>NONE</option><option>T4</option><option>L4</option><option>G4</option><option selected>A100</option><option>H100</option><option>V5E1</option><option>V6E1</option></select></label>
+      <label>高内存 <select id="new-high-mem"><option value="false" selected>否</option><option value="true">是</option></select></label>
+      <label>最低显存 MiB <input id="new-vram" type="number" min="0" placeholder="空"></label>
+      <label>最长运行秒 <input id="new-max-runtime" type="number" value="7200"></label>
+      <label>最大花费 CU <input id="new-max-spend" type="number" step="0.1" placeholder="空"></label>
+      <label>空闲停止秒 <input id="new-idle" type="number" placeholder="空"></label>
+      <button onclick="provision()">创建</button>
+    </div>
+  </section>
+
+  <section><h2>运行时</h2><button onclick="load()">刷新</button><div id="runtimes"></div></section>
+
+  <section><h2>端口转发</h2>
+    <div class="row"><label>会话 <input id="tunnel-session"></label><label>账号 <input id="tunnel-account"></label><label>本地端口 <input id="tunnel-local" type="number" value="7860"></label><label>远程端口 <input id="tunnel-remote" type="number" value="7860"></label><label>健康路径 <input id="tunnel-health" placeholder="/health"></label><button onclick="openTunnel()">打开</button></div>
+    <div id="tunnels"></div>
+  </section>
+
+  <section><h2>插件与部署</h2>
+    <button onclick="installPlugin('git')">从 Git 安装插件</button><button onclick="installPlugin('folder')">从服务器目录安装插件</button><button onclick="setSecret()">设置 HF Token / 密钥</button><button onclick="hfSearch()">搜索 Hugging Face</button>
+    <div id="plugins"></div>
+  </section>
+
+  <section><h2>后台任务</h2><div id="jobs"></div></section>
+</main>
+<script>
+let state = { runtimes: [], accounts: [], plugins: [], templates: {} };
+const esc = (v) => String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function api(path, options = {}, retry = true) {
+  const headers = { ...(options.headers || {}) };
+  if (options.body) headers['content-type'] = 'application/json';
+  const token = localStorage.getItem('cpw-token');
+  if (token) headers.authorization = 'Bearer ' + token;
+  const response = await fetch(path, { ...options, headers });
+  if (response.status === 401 && retry) {
+    const entered = prompt('服务器要求访问令牌，请输入 Bearer token：');
+    if (entered) {
+      localStorage.setItem('cpw-token', entered);
+      return api(path, options, false);
+    }
+  }
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = { error: text }; }
+  if (!response.ok) throw new Error(data?.error || response.statusText);
+  return data;
+}
+const post = (path, body) => api(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
+function cards(items, render, empty) { return items.length ? items.map((item, index) => render(item, index)).join('') : `<div class="card muted">${empty}</div>`; }
+function showError(error) { document.getElementById('health').innerHTML = `<span class="bad">${esc(error.message)}</span>`; }
+function num(id) { const v = document.getElementById(id).value.trim(); return v ? Number(v) : null; }
+function text(id) { return document.getElementById(id).value.trim(); }
+function pretty(value) { return esc(JSON.stringify(value, null, 2)); }
+async function run(action) { try { await action(); await load(); } catch (error) { showError(error); } }
+
+async function load() {
+  try {
+    const health = await api('/api/health');
+    document.getElementById('health').textContent = `backend: ${health.backend} · version: ${health.version}`;
+    const accounts = await api('/api/accounts');
+    state.accounts = accounts.accounts;
+    document.getElementById('accounts').innerHTML = cards(accounts.accounts, (a, i) =>
+      `<div class="card"><div class="row"><b>${esc(a.email || a.id)}</b>${accounts.active === a.id ? '<span class="ok">active</span>' : ''}<span class="muted">${esc(a.id)}</span></div><div class="row"><button onclick="switchAccount(${i})">切换</button><button class="secondary" onclick="impact(${i})">切换影响</button><button class="danger" onclick="removeAccount(${i})">删除</button></div></div>`,
+      '暂无账号');
+    const usage = await api('/api/usage');
+    document.getElementById('usage').innerHTML = cards(usage, u =>
+      `<div class="card"><b>${esc(u.email || u.account)}</b><details><summary>详情</summary><pre>${pretty(u)}</pre></details></div>`, '暂无用量数据');
+    const runtimes = await api('/api/runtimes');
+    state.runtimes = runtimes.runtimes;
+    document.getElementById('runtimes').innerHTML = cards(runtimes.runtimes, (r, i) =>
+      `<div class="card"><div class="row"><b>${esc(r.id.name || r.id.endpoint)}</b><span class="muted">${esc(r.hardware)} · ${esc(r.account_email || r.id.account)} · ${esc(r.region || 'unknown')}</span>${r.managed ? '<span class="ok">managed</span>' : '<span class="warn">external</span>'}</div><div class="row"><button class="danger" onclick="stopRuntime(${i})">停止</button><button onclick="extendRuntime(${i})">延长</button><button onclick="setAutoStop(${i})">设置自动停止</button><button onclick="cancelAutoStop(${i})">取消自动停止</button><button onclick="fillTunnel(${i})">转发端口</button></div><details><summary>详情</summary><pre>${pretty(r)}</pre></details></div>`,
+      '暂无运行时');
+    const tunnels = await api('/api/tunnels');
+    document.getElementById('tunnels').innerHTML = cards(tunnels, (t, i) =>
+      `<div class="card"><div class="row"><b>127.0.0.1:${t.spec.local_port} → ${esc(t.spec.session)}:${t.spec.remote_port}</b><span class="muted">${esc(t.state.state)}</span><button class="danger" onclick="closeTunnel(${t.id})">关闭</button></div><details><summary>详情</summary><pre>${pretty(t)}</pre></details></div>`, '暂无端口转发');
+    const plugins = await api('/api/plugins');
+    state.plugins = plugins;
+    document.getElementById('plugins').innerHTML = cards(plugins, (p, i) =>
+      `<div class="card"><div class="row"><b>${esc(p.manifest.name?.en || p.manifest.id)}</b><span class="muted">${esc(p.manifest.id)} · ${esc(p.manifest.version)}</span><span class="${p.enabled ? 'ok' : 'warn'}">${p.enabled ? 'enabled' : 'disabled'}</span></div><div class="row"><button onclick="runPlugin(${i})">运行/部署</button><button onclick="togglePlugin(${i})">${p.enabled ? '禁用' : '启用'}</button><button class="danger" onclick="removePlugin(${i})">删除</button></div><details><summary>详情</summary><pre>${pretty(p.manifest)}</pre></details></div>`, '暂无插件');
+    const jobs = await api('/api/jobs');
+    document.getElementById('jobs').innerHTML = cards(jobs.sort((a,b)=>b.created_at-a.created_at), j =>
+      `<div class="card"><div class="row"><b>${esc(j.kind)}</b><span class="${j.status === 'succeeded' ? 'ok' : j.status === 'failed' ? 'bad' : 'warn'}">${esc(j.status)}</span><span class="muted">${esc(j.id)}</span>${j.status === 'running' ? `<button class="danger" onclick="cancelJob('${esc(j.id)}')">取消</button>` : ''}</div>${j.error ? `<pre class="bad">${esc(j.error)}</pre>` : ''}<details><summary>事件与结果</summary><pre>${pretty({ events: j.events, result: j.result })}</pre></details></div>`, '暂无任务');
+  } catch (error) { showError(error); }
+}
+
+async function probe() { document.getElementById('environment').textContent = JSON.stringify(await api('/api/environment/probe'), null, 2); }
+async function installCli() { const method = prompt('安装方式：uv / install_uv_then_cli / pip_user', 'uv'); if (method) alert('任务已开始: ' + (await post('/api/environment/install-cli', method)).id); }
+async function editDefaults() { const current = await api('/api/defaults'); const edited = prompt('编辑 JSON 默认策略', JSON.stringify(current)); if (edited) await post('/api/defaults', JSON.parse(edited)); }
+async function checkUpdate() { alert(JSON.stringify(await post('/api/update/check'), null, 2)); }
+
+async function beginLogin() {
+  const started = await post('/api/accounts/login/begin');
+  window.open(started.auth_url, '_blank');
+  const code = prompt('已打开 Google 授权页。请粘贴授权码：');
+  if (code) await post('/api/accounts/login/submit', { code }); else await post('/api/accounts/login/cancel');
+}
+async function adoptAccount() { await post('/api/accounts/adopt'); }
+async function switchAccount(i) { if (confirm('切换账号会关闭当前账号的端口转发，继续？')) await post('/api/accounts/switch', state.accounts[i].id); }
+async function impact(i) { alert(JSON.stringify(await api('/api/accounts/switch-impact/' + encodeURIComponent(state.accounts[i].id)), null, 2)); }
+async function removeAccount(i) { if (confirm('删除保存的账号？')) await post('/api/accounts/remove', state.accounts[i].id); }
+async function refreshUsage() { await post('/api/usage/refresh'); }
+async function guardPoll() { alert(JSON.stringify(await post('/api/guard/poll'), null, 2)); }
+
+function provisionSpec() {
+  const defaultsName = 'web-' + Math.random().toString(16).slice(2, 6);
+  return {
+    name: text('new-name') || defaultsName,
+    accelerator: document.getElementById('new-accelerator').value,
+    high_mem: document.getElementById('new-high-mem').value === 'true',
+    min_vram_mib: num('new-vram'),
+    max_attempts: 3,
+    retry_delay: 20,
+    on_exhausted: 'stop_and_fail',
+    guard: { max_runtime: num('new-max-runtime'), max_spend_cu: num('new-max-spend'), min_balance_cu: null, idle_timeout: num('new-idle') }
+  };
+}
+async function provision() { const started = await post('/api/runtimes/provision', provisionSpec()); alert('创建任务已开始: ' + started.id); }
+async function stopRuntime(i) { if (confirm('停止这个 runtime 并结束计费？')) await post('/api/runtimes/stop', state.runtimes[i].id); }
+async function extendRuntime(i) { const seconds = Number(prompt('延长多少秒？', '7200')); if (seconds) await post('/api/runtimes/extend', { target: state.runtimes[i].id, seconds }); }
+async function setAutoStop(i) { const seconds = Number(prompt('多少秒后自动停止？', '7200')); if (seconds) await post('/api/runtimes/auto-stop', { target: state.runtimes[i].id, seconds }); }
+async function cancelAutoStop(i) { await post('/api/runtimes/auto-stop/cancel', state.runtimes[i].id); }
+function fillTunnel(i) { const r = state.runtimes[i]; document.getElementById('tunnel-session').value = r.id.name || ''; document.getElementById('tunnel-account').value = r.id.account; }
+
+async function openTunnel() {
+  await post('/api/tunnels/open', { account: text('tunnel-account'), session: text('tunnel-session'), local_port: num('tunnel-local'), remote_port: num('tunnel-remote'), health_path: text('tunnel-health') || null });
+}
+async function closeTunnel(id) { await post('/api/tunnels/close', id); }
+
+async function installPlugin(kind) { const location = prompt(kind === 'git' ? '插件 Git URL' : '服务器上的插件目录'); if (location) await post('/api/plugins/install/' + kind, { location }); }
+async function togglePlugin(i) { const p = state.plugins[i]; await post('/api/plugins/enabled', { id: p.manifest.id, enabled: !p.enabled }); }
+async function removePlugin(i) { if (confirm('删除插件？')) await post('/api/plugins/remove', state.plugins[i].manifest.id); }
+async function runPlugin(i) {
+  const id = state.plugins[i].manifest.id;
+  const template = state.templates[id] || await api('/api/plugins/template/' + encodeURIComponent(id));
+  state.templates[id] = template;
+  const edited = prompt('编辑插件运行 JSON（target 可改为 existing 或 provision）', JSON.stringify(template, null, 2));
+  if (edited) alert('插件任务已开始: ' + (await post('/api/plugins/run', JSON.parse(edited))).id);
+}
+async function setSecret() { const name = prompt('密钥名称', 'hf_token'); if (!name) return; const value = prompt('密钥值（不会回显）'); if (value) await post('/api/secrets', { name, value }); }
+async function hfSearch() { const q = prompt('搜索模型'); if (!q) return; const result = await api('/api/hf/search?q=' + encodeURIComponent(q) + '&limit=10'); alert(JSON.stringify(result, null, 2)); }
+async function cancelJob(id) { await post('/api/jobs/' + encodeURIComponent(id) + '/cancel'); }
+
+for (const fn of [probe, installCli, editDefaults, checkUpdate, beginLogin, adoptAccount, switchAccount, impact, removeAccount, refreshUsage, guardPoll, provision, stopRuntime, extendRuntime, setAutoStop, cancelAutoStop, openTunnel, closeTunnel, installPlugin, togglePlugin, removePlugin, runPlugin, setSecret, hfSearch, cancelJob]) {
+  window[fn.name] = fn;
+}
+load();
+setInterval(load, 5000);
+</script>
+</body></html>

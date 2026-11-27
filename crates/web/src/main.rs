@@ -252,7 +252,18 @@ where
 {
     let id = format!("{}-{}", kind, &nonce()[..8]);
     let cancel = CancelToken::new();
-    jobs.lock().unwrap_or_else(|e| e.into_inner()).insert(
+    let mut guard = jobs.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 200 {
+        let oldest_finished = guard
+            .iter()
+            .filter(|(_, job)| !matches!(job.status, JobStatus::Running))
+            .min_by_key(|(_, job)| job.created_at)
+            .map(|(id, _)| id.clone());
+        if let Some(old_id) = oldest_finished {
+            guard.remove(&old_id);
+        }
+    }
+    guard.insert(
         id.clone(),
         Job {
             kind: kind.to_owned(),
@@ -264,6 +275,7 @@ where
             created_at: SystemTime::now(),
         },
     );
+    drop(guard);
     let thread_jobs = jobs.clone();
     let thread_id = id.clone();
     thread::spawn(move || {
@@ -896,10 +908,18 @@ async fn discard_preview(
     Ok(ok())
 }
 
+const ENDPOINT_AUTHORIZATION: &str = "x-colab-endpoint-authorization";
+
 fn header_allowed(name: &axum::http::HeaderName) -> bool {
     !matches!(
         name.as_str(),
-        "connection" | "host" | "content-length" | "transfer-encoding" | "authorization" | "cookie"
+        "connection"
+            | "host"
+            | "content-length"
+            | "transfer-encoding"
+            | "authorization"
+            | "cookie"
+            | ENDPOINT_AUTHORIZATION
     )
 }
 
@@ -933,7 +953,9 @@ async fn proxy_tunnel_request(
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     let mut upstream = state.http.request(method, url).body(bytes);
     for (name, value) in &headers {
-        if header_allowed(name) {
+        if name.as_str() == ENDPOINT_AUTHORIZATION {
+            upstream = upstream.header(axum::http::header::AUTHORIZATION, value);
+        } else if header_allowed(name) {
             upstream = upstream.header(name, value);
         }
     }
@@ -1241,6 +1263,9 @@ mod tests {
         )));
         assert!(!header_allowed(&axum::http::HeaderName::from_static(
             "cookie"
+        )));
+        assert!(!header_allowed(&axum::http::HeaderName::from_static(
+            ENDPOINT_AUTHORIZATION
         )));
         assert!(header_allowed(&axum::http::HeaderName::from_static(
             "content-type"

@@ -41,6 +41,55 @@ location / {
 
 The app uses ordinary HTTP requests and browser polling, so no WebSocket-specific proxy rules are needed.
 
+## Deployed endpoints and port forwarding
+
+Colab runtime port forwards listen on the server's loopback interface. They do not need separate public ports: the web server exposes each live tunnel through the same authenticated origin as the UI:
+
+```text
+/proxy/{tunnel-id}/...
+```
+
+For example, a plugin endpoint forwarded as tunnel `1` can be reached as `https://colab.example.com/proxy/1/v1`. The proxy forwards arbitrary HTTP methods, request bodies and streaming response bodies. The web UI automatically uses these same-origin proxy URLs for plugin endpoints and tunnel cards. Bearer credentials and cookies used by the management UI are not forwarded to the runtime endpoint.
+
+The proxy is for HTTP services (OpenAI-compatible APIs, web chats, health endpoints). It does not expose arbitrary TCP or non-HTTP protocols.
+
+## Production service example
+
+Build once on the server:
+
+```sh
+cargo build --release -p colab-playground-web
+install -Dm755 target/release/colab-playground-web /usr/local/bin/colab-playground-web
+```
+
+A minimal systemd unit:
+
+```ini
+[Unit]
+Description=Colab Playground Web
+After=network-online.target
+
+[Service]
+Type=simple
+User=colab-playground
+Environment=COLAB_PLAYGROUND_WEB_TOKEN=change-me
+ExecStart=/usr/local/bin/colab-playground-web --real --listen 127.0.0.1:8080
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Run it as the user that owns the Colab CLI credentials. Keep `--listen` on loopback when a reverse proxy terminates TLS and external traffic. If you deliberately bind a non-loopback address without a token, startup prints a warning.
+
+## API notes
+
+API errors are JSON and include the machine-readable core error `kind`, validation `params`, and a suggested `next_step` when available. Validation errors use HTTP 400, missing objects 404, state conflicts 409, upstream HTTP failures 502, and timeout-like failures 504.
+
+The web implementation intentionally does not migrate desktop-only operating-system integration: native self-update installation/relaunch, OS light/dark theme detection, native window controls, and OS keyring UI prompts. Update checking is available, but upgrading a deployed web service is deliberately left to the server package/process manager. Web settings are browser/server-side rather than the desktop app's language/theme settings.
+
+In-memory job history is cleared when the service restarts; runtime/account/session state is persisted by the core backend as in the desktop app.
+
 ## Configuration
 
 Default cost/runtime policy is persisted in `web-settings.json` in `${XDG_CONFIG_HOME:-~/.config}/colab-playground` on Linux. `COLAB_PLAYGROUND_CONFIG_DIR` replaces that directory. Runtime state, account metadata and plugins use the same core data directory as the desktop app.

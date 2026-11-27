@@ -4,34 +4,36 @@
 //! long operations run as cancellable jobs whose events can be polled by the
 //! browser. Bind to localhost and put TLS/authentication in the reverse proxy.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
 use axum::Router;
+use axum::body::{self, Body};
 use axum::extract::Request;
 use axum::extract::{Json, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::Html;
-use axum::routing::{get, post};
+use axum::response::{Html, Response};
+use axum::routing::{any, get, post};
 use colab_playground_core::accounts::{AccountId, AccountsView, nonce};
 use colab_playground_core::backend::{
-    AccountUsageView, Backend, BackendKind, Events, InstallMethod, LoginFlow, PluginRunSpec,
-    RuntimeRef, RuntimesView, StopOptions, SwitchImpact,
+    AccountUsageView, Backend, BackendKind, Events, GuardReport, InstallMethod, LoginFlow,
+    PluginRunSpec, RuntimeRef, RuntimesView, StopOptions, SwitchImpact,
 };
 use colab_playground_core::host::ProbeReport;
 use colab_playground_core::mock::{MockBackend, MockConfig};
 use colab_playground_core::paths::write_atomic;
-use colab_playground_core::plugins::PluginInfo;
+use colab_playground_core::plugins::{PluginInfo, PluginPreview};
 use colab_playground_core::provision::ProvisionSpec;
 use colab_playground_core::real::{RealBackend, RealConfig};
-use colab_playground_core::tunnel::{TunnelId, TunnelInfo, TunnelSpec};
-use colab_playground_core::{CancelToken, Defaults, Toolchain};
+use colab_playground_core::tunnel::{TunnelEvent, TunnelId, TunnelInfo, TunnelSpec};
+use colab_playground_core::{CancelToken, Defaults, ErrorKind, Toolchain};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
@@ -41,6 +43,9 @@ struct AppState {
     login: Arc<Mutex<Option<Box<dyn LoginFlow>>>>,
     settings_path: Option<PathBuf>,
     auth_token: Option<String>,
+    background: Arc<Mutex<BackgroundStatus>>,
+    plugin_previews: Arc<Mutex<HashMap<String, PluginPreview>>>,
+    http: reqwest::Client,
 }
 
 type JobStore = Arc<Mutex<HashMap<String, Job>>>;
@@ -120,6 +125,13 @@ fn save_settings(
     Ok(())
 }
 
+#[derive(Clone, Default, Serialize)]
+struct BackgroundStatus {
+    last_run_at: Option<u64>,
+    last_error: Option<String>,
+    last_report: Option<serde_json::Value>,
+}
+
 #[derive(Serialize)]
 struct Health {
     ok: bool,
@@ -130,6 +142,12 @@ struct Health {
 #[derive(Serialize)]
 struct ErrorBody {
     error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_step: Option<String>,
 }
 
 type ApiResult<T> = Result<T, (StatusCode, Json<ErrorBody>)>;
@@ -139,6 +157,50 @@ fn error_with(status: StatusCode, error: impl std::fmt::Display) -> (StatusCode,
         status,
         Json(ErrorBody {
             error: error.to_string(),
+            kind: None,
+            params: None,
+            next_step: None,
+        }),
+    )
+}
+
+fn core_error(error: colab_playground_core::Error) -> (StatusCode, Json<ErrorBody>) {
+    use ErrorKind as K;
+    let status = match error.kind {
+        K::InvalidInput | K::ManifestInvalid | K::LoginInvalidCode => StatusCode::BAD_REQUEST,
+        K::AccountNotFound | K::PluginNotFound | K::SessionGone => StatusCode::NOT_FOUND,
+        K::PluginExists
+        | K::AddInProgress
+        | K::SessionLimitReached
+        | K::PortInUse
+        | K::PortReserved
+        | K::SshBusy
+        | K::Busy
+        | K::AccountNotActive
+        | K::NoActiveAccount
+        | K::ActiveAccountNotAdopted => StatusCode::CONFLICT,
+        K::AuthRequired | K::LoginVerificationFailed | K::LegacyTokenPresent => {
+            StatusCode::UNAUTHORIZED
+        }
+        K::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        K::Timeout | K::AllocationTimeout | K::ExecTimeout => StatusCode::GATEWAY_TIMEOUT,
+        K::Http | K::GitFailed | K::HealthCheckFailed | K::ConnectionLost => {
+            StatusCode::BAD_GATEWAY
+        }
+        K::Unsupported | K::UnsupportedCliVersion | K::HttpUnavailable => {
+            StatusCode::NOT_IMPLEMENTED
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        Json(ErrorBody {
+            error: error.to_string(),
+            kind: Some(error.kind.as_str().to_owned()),
+            params: Some(error.params),
+            next_step: serde_json::to_value(error.next_step)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned)),
         }),
     )
 }
@@ -163,7 +225,7 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(api_error)?
-        .map_err(api_error)
+        .map_err(core_error)
 }
 
 fn job_view(id: &str, job: &Job) -> JobView {
@@ -255,6 +317,72 @@ fn ok() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true }))
 }
 
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn spawn_usage_guard(backend: Arc<dyn Backend>, background: Arc<Mutex<BackgroundStatus>>) {
+    let active = Arc::new(AtomicBool::new(false));
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            interval.tick().await;
+            if !backend.usage_poll_due()
+                || active
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+            {
+                continue;
+            }
+            let poll_backend = backend.clone();
+            let poll_background = background.clone();
+            let poll_active = active.clone();
+            tokio::task::spawn_blocking(move || {
+                let cancel = CancelToken::new();
+                let result: colab_playground_core::Result<GuardReport> = (|| {
+                    let report = poll_backend.guard_poll(&cancel)?;
+                    let covered: BTreeSet<AccountId> = report
+                        .decisions
+                        .iter()
+                        .map(|decision| decision.session.account.clone())
+                        .chain(
+                            report
+                                .vanished
+                                .iter()
+                                .map(|runtime| runtime.account.clone()),
+                        )
+                        .collect();
+                    let uncovered: Vec<AccountId> = report
+                        .usage
+                        .iter()
+                        .map(|usage| usage.account.clone())
+                        .filter(|account| !covered.contains(account))
+                        .collect();
+                    if !uncovered.is_empty() {
+                        poll_backend.refresh_usage(&uncovered, &cancel)?;
+                    }
+                    Ok(report)
+                })();
+                let mut status = poll_background.lock().unwrap_or_else(|e| e.into_inner());
+                status.last_run_at = Some(unix_secs(SystemTime::now()));
+                match result {
+                    Ok(report) => {
+                        status.last_error = None;
+                        status.last_report = serde_json::to_value(report).ok();
+                    }
+                    Err(error) => {
+                        status.last_error = Some(error.to_string());
+                    }
+                }
+                drop(status);
+                poll_active.store(false, Ordering::SeqCst);
+            });
+        }
+    });
+}
+
 async fn require_token(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -312,7 +440,7 @@ async fn get_defaults(State(state): State<AppState>) -> Json<Defaults> {
 async fn set_defaults(
     State(state): State<AppState>,
     Json(defaults): Json<Defaults>,
-) -> ApiResult<Json<serde_json::Value>> {
+) -> ApiResult<Json<Defaults>> {
     blocking(move || {
         save_settings(
             state.settings_path.as_ref(),
@@ -320,11 +448,11 @@ async fn set_defaults(
                 defaults: defaults.clone(),
             },
         )?;
-        state.backend.set_defaults(defaults);
-        Ok(())
+        state.backend.set_defaults(defaults.clone());
+        Ok(defaults)
     })
-    .await?;
-    Ok(ok())
+    .await
+    .map(Json)
 }
 
 // ---- accounts
@@ -374,12 +502,9 @@ async fn submit_login(
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or_else(|| bad_request("no login is in progress"))?;
-    blocking(move || {
-        flow.submit_code(&body.code, &CancelToken::new())
-            .map(|_| ())
-    })
-    .await?;
-    Ok(ok())
+    blocking(move || flow.submit_code(&body.code, &CancelToken::new()))
+        .await
+        .map(|account| Json(serde_json::to_value(account).unwrap_or_default()))
 }
 
 async fn cancel_login(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
@@ -563,7 +688,21 @@ async fn run_plugin(
     Json(spec): Json<PluginRunSpec>,
 ) -> ApiResult<Json<JobStarted>> {
     let id = spawn_job(&state.jobs, "plugin-run", move |events, cancel| {
-        state.backend.run_plugin(spec, events, &cancel)
+        let outcome = state.backend.run_plugin(spec, events, &cancel)?;
+        let (tunnel_events, _tunnel_receiver) = channel::<TunnelEvent>();
+        for endpoint in &outcome.endpoints {
+            let _ = state.backend.open_tunnel(
+                TunnelSpec {
+                    account: outcome.account.clone(),
+                    session: outcome.session.clone(),
+                    local_port: endpoint.remote_port,
+                    remote_port: endpoint.remote_port,
+                    health_path: endpoint.health.clone(),
+                },
+                tunnel_events.clone(),
+            );
+        }
+        Ok(outcome)
     });
     Ok(Json(JobStarted { id }))
 }
@@ -593,34 +732,6 @@ async fn remove_plugin(
 #[derive(Deserialize)]
 struct PluginInstall {
     location: String,
-}
-
-async fn install_plugin_git(
-    State(state): State<AppState>,
-    Json(body): Json<PluginInstall>,
-) -> ApiResult<Json<PluginInfo>> {
-    blocking(move || {
-        let preview = state
-            .backend
-            .inspect_plugin_git(&body.location, &CancelToken::new())?;
-        state.backend.install_plugin(&preview)
-    })
-    .await
-    .map(Json)
-}
-
-async fn install_plugin_folder(
-    State(state): State<AppState>,
-    Json(body): Json<PluginInstall>,
-) -> ApiResult<Json<PluginInfo>> {
-    blocking(move || {
-        let preview = state
-            .backend
-            .inspect_plugin_folder(std::path::Path::new(&body.location))?;
-        state.backend.install_plugin(&preview)
-    })
-    .await
-    .map(Json)
 }
 
 #[derive(Deserialize)]
@@ -694,6 +805,166 @@ async fn hf_files(
     Ok(Json(serde_json::to_value(result).map_err(api_error)?))
 }
 
+async fn background_status(State(state): State<AppState>) -> Json<BackgroundStatus> {
+    Json(
+        state
+            .background
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
+    )
+}
+
+async fn measured_rates(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let rates = blocking(move || Ok(state.backend.measured_rates())).await?;
+    Ok(Json(serde_json::to_value(rates).map_err(api_error)?))
+}
+
+async fn provision_template(State(state): State<AppState>) -> Json<ProvisionSpec> {
+    let defaults = state.backend.defaults();
+    let name = state.backend.new_session_name(None);
+    Json(defaults.provision_spec(name))
+}
+
+#[derive(Serialize)]
+struct PreviewStarted {
+    id: String,
+    preview: PluginPreview,
+}
+
+fn store_preview(state: &AppState, preview: PluginPreview) -> PreviewStarted {
+    let id = format!("preview-{}", &nonce()[..8]);
+    state
+        .plugin_previews
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.clone(), preview.clone());
+    PreviewStarted { id, preview }
+}
+
+async fn preview_plugin_git(
+    State(state): State<AppState>,
+    Json(body): Json<PluginInstall>,
+) -> ApiResult<Json<PreviewStarted>> {
+    let backend = state.backend.clone();
+    let preview =
+        blocking(move || backend.inspect_plugin_git(&body.location, &CancelToken::new())).await?;
+    Ok(Json(store_preview(&state, preview)))
+}
+
+async fn preview_plugin_folder(
+    State(state): State<AppState>,
+    Json(body): Json<PluginInstall>,
+) -> ApiResult<Json<PreviewStarted>> {
+    let backend = state.backend.clone();
+    let preview =
+        blocking(move || backend.inspect_plugin_folder(std::path::Path::new(&body.location)))
+            .await?;
+    Ok(Json(store_preview(&state, preview)))
+}
+
+async fn install_preview(
+    State(state): State<AppState>,
+    Json(id): Json<String>,
+) -> ApiResult<Json<PluginInfo>> {
+    let preview = state
+        .plugin_previews
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+        .ok_or_else(|| not_found("plugin preview not found"))?;
+    blocking(move || state.backend.install_plugin(&preview))
+        .await
+        .map(Json)
+}
+
+async fn discard_preview(
+    State(state): State<AppState>,
+    Json(id): Json<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let preview = state
+        .plugin_previews
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+        .ok_or_else(|| not_found("plugin preview not found"))?;
+    blocking(move || {
+        state.backend.discard_plugin_preview(&preview);
+        Ok(())
+    })
+    .await?;
+    Ok(ok())
+}
+
+fn header_allowed(name: &axum::http::HeaderName) -> bool {
+    !matches!(
+        name.as_str(),
+        "connection" | "host" | "content-length" | "transfer-encoding" | "authorization" | "cookie"
+    )
+}
+
+async fn proxy_tunnel_request(
+    state: AppState,
+    id: TunnelId,
+    path: &str,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    let tunnel = blocking(move || Ok(state.backend.tunnels()))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .into_iter()
+        .find(|tunnel| tunnel.id == id && !tunnel.state.is_terminal())
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let query = request
+        .uri()
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let url = format!(
+        "http://127.0.0.1:{}/{}{}",
+        tunnel.spec.local_port,
+        path.trim_start_matches('/'),
+        query
+    );
+    let method = request.method().clone();
+    let headers = request.headers().clone();
+    let bytes = body::to_bytes(request.into_body(), 100 * 1024 * 1024)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let mut upstream = state.http.request(method, url).body(bytes);
+    for (name, value) in &headers {
+        if header_allowed(name) {
+            upstream = upstream.header(name, value);
+        }
+    }
+    let response = upstream.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let mut builder = Response::builder().status(response.status());
+    for (name, value) in response.headers() {
+        if header_allowed(name) {
+            builder = builder.header(name, value);
+        }
+    }
+    builder
+        .body(Body::from_stream(response.bytes_stream()))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn proxy_tunnel_root(
+    State(state): State<AppState>,
+    Path(id): Path<TunnelId>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    proxy_tunnel_request(state, id, "", request).await
+}
+
+async fn proxy_tunnel_path(
+    State(state): State<AppState>,
+    Path((id, path)): Path<(TunnelId, String)>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    proxy_tunnel_request(state, id, &path, request).await
+}
+
 // ---- jobs and update check
 
 async fn jobs(State(state): State<AppState>) -> Json<Vec<JobView>> {
@@ -723,6 +994,13 @@ async fn check_update(State(state): State<AppState>) -> ApiResult<Json<serde_jso
 }
 
 const INDEX: &str = include_str!("../static/index.html");
+
+async fn index() -> impl axum::response::IntoResponse {
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-cache")],
+        Html(INDEX),
+    )
+}
 
 #[derive(Default)]
 struct HostOptions {
@@ -759,7 +1037,7 @@ fn backend_from_args(
 
 fn build_app(state: AppState) -> Router {
     Router::new()
-        .route("/", get(|| async { Html(INDEX) }))
+        .route("/", get(index))
         .route("/api/health", get(health))
         .route("/api/environment/probe", get(probe))
         .route("/api/environment/install-cli", post(install_cli))
@@ -778,22 +1056,29 @@ fn build_app(state: AppState) -> Router {
         .route("/api/usage", get(usage))
         .route("/api/usage/refresh", post(refresh_usage))
         .route("/api/runtimes", get(runtimes))
+        .route("/api/runtimes/template", get(provision_template))
+        .route("/api/runtimes/measured-rates", get(measured_rates))
         .route("/api/runtimes/provision", post(provision_runtime))
         .route("/api/runtimes/stop", post(stop_runtime))
         .route("/api/runtimes/extend", post(extend_runtime))
         .route("/api/runtimes/auto-stop", post(set_auto_stop))
         .route("/api/runtimes/auto-stop/cancel", post(cancel_auto_stop))
         .route("/api/guard/poll", post(guard_poll))
+        .route("/api/background", get(background_status))
         .route("/api/tunnels", get(tunnels))
         .route("/api/tunnels/open", post(open_tunnel))
         .route("/api/tunnels/close", post(close_tunnel))
+        .route("/proxy/{id}", any(proxy_tunnel_root))
+        .route("/proxy/{id}/{*path}", any(proxy_tunnel_path))
         .route("/api/plugins", get(plugins))
         .route("/api/plugins/template/{id}", get(plugin_template))
         .route("/api/plugins/run", post(run_plugin))
         .route("/api/plugins/enabled", post(set_plugin_enabled))
         .route("/api/plugins/remove", post(remove_plugin))
-        .route("/api/plugins/install/git", post(install_plugin_git))
-        .route("/api/plugins/install/folder", post(install_plugin_folder))
+        .route("/api/plugins/preview/git", post(preview_plugin_git))
+        .route("/api/plugins/preview/folder", post(preview_plugin_folder))
+        .route("/api/plugins/install", post(install_preview))
+        .route("/api/plugins/preview/discard", post(discard_preview))
         .route("/api/secrets", post(set_secret))
         .route("/api/secrets/has/{name}", get(has_secret))
         .route("/api/secrets/delete", post(delete_secret))
@@ -873,17 +1158,28 @@ async fn main() {
             eprintln!("failed to initialise backend: {error}");
             std::process::exit(1);
         });
+    let background = Arc::new(Mutex::new(BackgroundStatus::default()));
+    spawn_usage_guard(backend.clone(), background.clone());
+    let auth_configured = auth_token.is_some();
     let app = build_app(AppState {
         backend,
         jobs: Arc::new(Mutex::new(HashMap::new())),
         login: Arc::new(Mutex::new(None)),
         settings_path: settings_file,
         auth_token,
+        background,
+        plugin_previews: Arc::new(Mutex::new(HashMap::new())),
+        http: reqwest::Client::new(),
     });
     let address: SocketAddr = listen.parse().unwrap_or_else(|error| {
         eprintln!("invalid listen address {listen:?}: {error}");
         std::process::exit(2);
     });
+    if !auth_configured && !address.ip().is_loopback() {
+        eprintln!(
+            "warning: {address} is reachable from other machines and no bearer token is configured; keep it behind an authenticated reverse proxy"
+        );
+    }
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .unwrap_or_else(|error| {
@@ -929,5 +1225,25 @@ mod tests {
     fn default_policy_shape_is_stable() {
         let policy: GuardPolicy = serde_json::from_str("{}").unwrap();
         assert_eq!(policy, GuardPolicy::unlimited());
+    }
+
+    #[test]
+    fn core_errors_keep_kind_and_use_client_visible_status() {
+        let (status, body) = core_error(colab_playground_core::Error::invalid("account", "bad"));
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body.0.kind.as_deref(), Some("invalid_input"));
+    }
+
+    #[test]
+    fn proxy_does_not_forward_management_credentials() {
+        assert!(!header_allowed(&axum::http::HeaderName::from_static(
+            "authorization"
+        )));
+        assert!(!header_allowed(&axum::http::HeaderName::from_static(
+            "cookie"
+        )));
+        assert!(header_allowed(&axum::http::HeaderName::from_static(
+            "content-type"
+        )));
     }
 }

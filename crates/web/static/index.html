@@ -72,20 +72,20 @@
   <section><h2>后台任务</h2><div id="jobs"></div></section>
 </main>
 <script>
-let state = { runtimes: [], accounts: [], plugins: [], tunnels: [], defaults: null, defaultsEditing: false, pluginRun: null };
+let state = { runtimes: [], accounts: [], plugins: [], tunnels: [], defaults: null, defaultsEditing: false, guardReport: null, runtimeEditing: false, runtimeDefaultsApplied: false, pluginRun: null };
 const pathBase = location.pathname.replace(/[^/]*$/, '');
 const apiBase = pathBase + 'api';
 const esc = (v) => String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 async function api(path, options = {}, retry = true) {
   const headers = { ...(options.headers || {}) };
   if (options.body) headers['content-type'] = 'application/json';
-  const token = localStorage.getItem('cpw-token');
+  const token = sessionStorage.getItem('cpw-token');
   if (token) headers.authorization = 'Bearer ' + token;
   const response = await fetch(apiBase + '/' + path, { ...options, headers });
   if (response.status === 401 && retry) {
     const entered = prompt('服务器要求访问令牌，请输入 Bearer token：');
     if (entered) {
-      localStorage.setItem('cpw-token', entered);
+      sessionStorage.setItem('cpw-token', entered);
       return api(path, options, false);
     }
   }
@@ -99,6 +99,8 @@ const post = (path, body) => api(path, { method: 'POST', body: body === undefine
 const val = (id) => document.getElementById(id)?.value.trim() || '';
 const numVal = (id) => { const v = val(id); return v === '' ? null : Number(v); };
 const escAttr = esc;
+function l10n(text) { return text?.['zh-CN'] || text?.zh || text?.en || Object.values(text || {})[0] || ''; }
+function proxyUrl(tunnel, path = '/') { return `${pathBase}proxy/${encodeURIComponent(tunnel.proxy_token || '')}/${tunnel.id}${path}`; }
 function cards(items, render, empty) { return items.length ? items.map((item, index) => render(item, index)).join('') : `<div class="card muted">${empty}</div>`; }
 function showError(error) { document.getElementById('health').innerHTML = `<span class="bad">${esc(error.message)}</span>`; }
 function pretty(value) { return esc(JSON.stringify(value, null, 2)); }
@@ -140,17 +142,55 @@ async function saveDefaults() {
 }
 function resetDefaultsForm(force) { state.defaultsEditing = false; renderDefaults(force); }
 
+function fmtDuration(seconds) {
+  seconds = Math.max(0, Math.round(seconds));
+  const h = Math.floor(seconds / 3600), m = Math.floor((seconds % 3600) / 60);
+  return h ? `${h}h${m}m` : m ? `${m}m${seconds % 60}s` : `${seconds}s`;
+}
+function runtimeActions(r, i) {
+  const stop = `<button class="danger" onclick="stopRuntime(${i})">停止</button>`;
+  if (!r.on_active_account) {
+    const accountIndex = state.accounts.findIndex(a => a.id === r.id.account);
+    return stop + (accountIndex >= 0 ? `<button onclick="switchAccount(${accountIndex})">切换到所属账号</button>` : '') + '<span class="muted">其他操作需要所属账号处于 active</span>';
+  }
+  const named = !!r.id.name;
+  const disabled = 'disabled title="需要命名会话且属于 active 账号"';
+  return stop +
+    `<button ${named ? `onclick="extendRuntime(${i})"` : disabled}>延长</button>` +
+    `<button ${named ? `onclick="setAutoStop(${i})"` : disabled}>设置自动停止</button>` +
+    `<button ${named && r.auto_stop_at ? `onclick="cancelAutoStop(${i})"` : disabled}>取消自动停止</button>` +
+    `<button ${named ? `onclick="fillTunnel(${i})"` : disabled}>转发端口</button>`;
+}
+function guardNotice(r) {
+  const hit = state.guardReport?.decisions?.find(d => d.session?.account === r.id.account && d.session?.name === r.id.name);
+  if (!hit) return '';
+  if (hit.error) return `<div class="bad">费用守护停止失败：${esc(hit.error.message || JSON.stringify(hit.error))}</div>`;
+  if (hit.decision?.decision === 'warn') return `<div class="warn">费用守护警告：${esc(JSON.stringify(hit.decision.concerns))}</div>`;
+  if (hit.decision?.decision === 'stop') return `<div class="bad">费用守护正在停止该会话：${esc(JSON.stringify(hit.decision.concerns || hit.decision))}</div>`;
+  return '';
+}
+function renderRuntime(r, i) {
+  const now = Date.now() / 1000;
+  const uptime = r.tracked?.spend?.started_at ? fmtDuration(now - r.tracked.spend.started_at) : '未知';
+  const rate = r.estimated_rate_cu_per_hour != null ? `≈${Number(r.estimated_rate_cu_per_hour).toFixed(2)} CU/h` : '未知';
+  const spend = r.estimated_spend_cu != null ? `≈${Number(r.estimated_spend_cu).toFixed(2)} CU` : '未知';
+  const auto = r.auto_stop_at ? fmtDuration(r.auto_stop_at - now) + '后停止' : (r.managed ? '无自动停止' : '不受管理');
+  return `<div class="card"><div class="row"><b>${esc(r.id.name || r.id.endpoint)}</b><span class="muted">${esc(r.hardware)} · ${esc(r.account_email || r.id.account)} · ${esc(r.region || 'unknown')}</span>${r.managed ? '<span class="ok">managed</span>' : '<span class="warn">external</span>'}${r.high_mem ? '<span class="muted">high-mem</span>' : ''}</div><div class="row muted"><span>运行 ${esc(uptime)}</span><span>速率 ${esc(rate)}</span><span>已耗 ${esc(spend)}</span><span>${esc(auto)}</span></div><div class="row">${runtimeActions(r, i)}</div>${guardNotice(r)}<details><summary>详情</summary><pre>${pretty(r)}</pre></details></div>`;
+}
+
 async function load() {
   try {
     const health = await api('health');
     document.getElementById('health').textContent = `backend: ${health.backend} · version: ${health.version}`;
     state.defaults = await api('defaults');
     renderDefaults();
+    applyRuntimeDefaults();
     const accounts = await api('accounts');
     state.accounts = accounts.accounts;
     document.getElementById('accounts').innerHTML = cards(accounts.accounts, (a, i) =>
       `<div class="card"><div class="row"><b>${esc(a.email || a.id)}</b>${accounts.active === a.id ? '<span class="ok">active</span>' : ''}<span class="muted">${esc(a.id)}</span></div><div class="row"><button onclick="switchAccount(${i})">切换</button><button class="secondary" onclick="impact(${i})">切换影响</button><button class="danger" onclick="removeAccount(${i})">删除</button></div></div>`, '暂无账号');
     const background = await api('background');
+    state.guardReport = background.last_report || null;
     document.getElementById('background').innerHTML = background.last_run_at
       ? `后台守护：${background.last_error ? '<span class="bad">' + esc(background.last_error) + '</span>' : '<span class="ok">正常</span>'} · ${new Date(background.last_run_at * 1000).toLocaleTimeString()}`
       : '后台守护：等待第一次轮询';
@@ -159,14 +199,14 @@ async function load() {
       `<div class="card"><div class="row"><b>${esc(u.email || u.account)}</b>${u.snapshot ? `<span class="ok">余额 ${Number(u.snapshot.balance_cu).toFixed(2)} CU</span><span class="muted">消耗 ${Number(u.snapshot.rate_cu_per_hour).toFixed(2)} CU/h</span>` : '<span class="warn">暂无快照</span>'}${u.last_error ? `<span class="bad">${esc(u.last_error)}</span>` : ''}</div><details><summary>详情</summary><pre>${pretty(u)}</pre></details></div>`, '暂无用量数据');
     const runtimes = await api('runtimes');
     state.runtimes = runtimes.runtimes;
-    document.getElementById('runtimes').innerHTML = cards(runtimes.runtimes, (r, i) =>
-      `<div class="card"><div class="row"><b>${esc(r.id.name || r.id.endpoint)}</b><span class="muted">${esc(r.hardware)} · ${esc(r.account_email || r.id.account)} · ${esc(r.region || 'unknown')}</span>${r.managed ? '<span class="ok">managed</span>' : '<span class="warn">external</span>'}</div><div class="row"><button class="danger" onclick="stopRuntime(${i})">停止</button><button onclick="extendRuntime(${i})">延长</button><button onclick="setAutoStop(${i})">设置自动停止</button><button onclick="cancelAutoStop(${i})">取消自动停止</button><button onclick="fillTunnel(${i})">转发端口</button></div><details><summary>详情</summary><pre>${pretty(r)}</pre></details></div>`, '暂无运行时');
+    const runtimeErrors = (runtimes.errors || []).map(e => `<div class="card"><span class="bad">${esc(e.account)} 的运行时列表获取失败</span><pre>${pretty(e.error)}</pre></div>`).join('');
+    document.getElementById('runtimes').innerHTML = runtimeErrors + cards(runtimes.runtimes, (r, i) => renderRuntime(r, i), '暂无运行时');
     state.tunnels = await api('tunnels');
     document.getElementById('tunnels').innerHTML = cards(state.tunnels, (t) =>
-      `<div class="card"><div class="row"><b>127.0.0.1:${t.spec.local_port} → ${esc(t.spec.session)}:${t.spec.remote_port}</b><a href="${pathBase}proxy/${t.id}/" target="_blank" rel="noreferrer">代理访问</a><span class="muted">${esc(t.state.state)}</span>${t.healthy === true ? '<span class="ok">healthy</span>' : t.healthy === false ? '<span class="warn">unhealthy</span>' : ''}<button class="danger" onclick="closeTunnel(${t.id})">关闭</button></div><details><summary>详情</summary><pre>${pretty(t)}</pre></details></div>`, '暂无端口转发');
+      `<div class="card"><div class="row"><b>127.0.0.1:${t.spec.local_port} → ${esc(t.spec.session)}:${t.spec.remote_port}</b><a href="${proxyUrl(t)}" target="_blank" rel="noreferrer">代理访问</a><span class="muted">${esc(t.state.state)}</span>${t.healthy === true ? '<span class="ok">healthy</span>' : t.healthy === false ? '<span class="warn">unhealthy</span>' : ''}<button class="danger" onclick="closeTunnel(${t.id})">关闭</button></div><details><summary>详情</summary><pre>${pretty(t)}</pre></details></div>`, '暂无端口转发');
     state.plugins = await api('plugins');
     document.getElementById('plugins').innerHTML = cards(state.plugins, (p, i) =>
-      `<div class="card"><div class="row"><b>${esc(p.manifest.name?.['zh-CN'] || p.manifest.name?.['zh-CN'] || p.manifest.name?.en || p.manifest.id)}</b><span class="muted">${esc(p.manifest.id)} · ${esc(p.manifest.version)}</span><span class="${p.enabled ? 'ok' : 'warn'}">${p.enabled ? '已启用' : '已禁用'}</span></div><div class="row"><button onclick="openPluginEditor(${i})">运行/部署</button><button onclick="togglePlugin(${i})">${p.enabled ? '禁用' : '启用'}</button><button class="danger" onclick="removePlugin(${i})">删除</button></div><details><summary>详情</summary><pre>${pretty(p.manifest)}</pre></details></div>`, '暂无插件');
+      `<div class="card"><div class="row"><b>${esc(l10n(p.manifest.name) || p.manifest.id)}</b><span class="muted">${esc(p.manifest.id)} · ${esc(p.manifest.version)}</span><span class="${p.enabled ? 'ok' : 'warn'}">${p.enabled ? '已启用' : '已禁用'}</span></div>${l10n(p.manifest.description) ? `<div class="muted">${esc(l10n(p.manifest.description))}</div>` : ''}<div class="row"><button onclick="openPluginEditor(${i})">运行/部署</button><button onclick="togglePlugin(${i})">${p.enabled ? '禁用' : '启用'}</button><button class="danger" ${(p.source?.kind || p.source) === 'bundled' ? 'disabled title="内置插件只能禁用"' : `onclick="removePlugin(${i})"`}>删除</button></div><details><summary>详情</summary><pre>${pretty(p.manifest)}</pre></details></div>`, '暂无插件');
     const jobs = await api('jobs');
     document.getElementById('jobs').innerHTML = cards(jobs.sort((a,b)=>b.created_at-a.created_at), j => renderJob(j), '暂无任务');
   } catch (error) { showError(error); }
@@ -177,7 +217,7 @@ function endpointLinks(result) {
     const tunnel = state.tunnels.find(t => t.spec.account === result.account && t.spec.session === result.session && t.spec.remote_port === e.remote_port && !['closed','failed'].includes(t.state.state));
     const cleanPath = e.path || '/';
     const url = tunnel
-      ? `${pathBase}proxy/${tunnel.id}${cleanPath}`
+      ? proxyUrl(tunnel, cleanPath)
       : `http://${location.hostname}:${e.remote_port}${cleanPath}`;
     return `<div class="row"><span class="muted">${esc(e.id)}</span><a class="endpoint" href="${escAttr(url)}" target="_blank" rel="noreferrer">${esc(url)}</a></div>`;
   }).join('')}</div>`;
@@ -196,8 +236,10 @@ async function installCli() { const method = prompt('安装方式：uv / install
 async function checkUpdate() { alert(JSON.stringify(await post('update/check'), null, 2)); }
 
 async function beginLogin() {
+  const popup = window.open('about:blank', '_blank');
   const started = await post('accounts/login/begin');
-  window.open(started.auth_url, '_blank');
+  if (popup) popup.location = started.auth_url;
+  else alert('浏览器拦截了授权页，请手动打开：\n' + started.auth_url);
   const code = prompt('已打开 Google 授权页。请粘贴授权码：');
   if (code) await post('accounts/login/submit', { code }); else await post('accounts/login/cancel');
 }
@@ -208,13 +250,25 @@ async function removeAccount(i) { if (confirm('删除保存的账号？')) await
 async function refreshUsage() { await post('usage/refresh'); }
 async function guardPoll() { alert(JSON.stringify(await post('guard/poll'), null, 2)); }
 
+function applyRuntimeDefaults() {
+  if (!state.defaults || state.runtimeEditing || state.runtimeDefaultsApplied) return;
+  const d = state.defaults;
+  document.getElementById('new-accelerator').value = d.accelerator || 'A100';
+  document.getElementById('new-high-mem').value = String(!!d.high_mem);
+  document.getElementById('new-vram').value = d.min_vram_mib ?? '';
+  document.getElementById('new-max-runtime').value = d.max_runtime ?? 7200;
+  document.getElementById('new-max-spend').value = d.max_spend_cu ?? '';
+  document.getElementById('new-idle').value = d.idle_timeout ?? '';
+  state.runtimeDefaultsApplied = true;
+}
 function provisionSpec(prefix = 'web') {
+  const d = state.defaults || {};
   return {
     name: val('new-name') || prefix + '-' + Math.random().toString(16).slice(2, 6),
     accelerator: document.getElementById('new-accelerator').value,
     high_mem: document.getElementById('new-high-mem').value === 'true',
-    min_vram_mib: numVal('new-vram'), max_attempts: 3, retry_delay: 20, on_exhausted: 'stop_and_fail',
-    guard: { max_runtime: numVal('new-max-runtime'), max_spend_cu: numVal('new-max-spend'), min_balance_cu: null, idle_timeout: numVal('new-idle') }
+    min_vram_mib: numVal('new-vram'), max_attempts: d.max_attempts || 3, retry_delay: d.retry_delay || 20, on_exhausted: d.on_exhausted || 'stop_and_fail',
+    guard: { max_runtime: numVal('new-max-runtime'), max_spend_cu: numVal('new-max-spend'), min_balance_cu: d.min_balance_cu ?? null, idle_timeout: numVal('new-idle') }
   };
 }
 async function provision() { const started = await post('runtimes/provision', provisionSpec()); alert('创建任务已开始: ' + started.id); }
@@ -231,7 +285,7 @@ async function installPlugin(kind) {
   if (!location) return;
   const started = await post('plugins/preview/' + kind, { location });
   const p = started.preview;
-  const text = `确认安装插件？\n\n${p.manifest.name?.['zh-CN'] || p.manifest.name?.en || p.manifest.id}\nID: ${p.manifest.id}\n版本: ${p.manifest.version}\n脚本大小: ${p.script_bytes} bytes\n\n脚本之后会在你的付费 Colab runtime 上运行。`;
+  const text = `确认安装插件？\n\n${l10n(p.manifest.name) || p.manifest.id}\nID: ${p.manifest.id}\n版本: ${p.manifest.version}\n脚本大小: ${p.script_bytes} bytes\n\n脚本之后会在你的付费 Colab runtime 上运行。`;
   if (confirm(text)) await post('plugins/install', started.id);
   else await post('plugins/preview/discard', started.id);
 }
@@ -241,15 +295,15 @@ async function removePlugin(i) { if (confirm('删除插件？')) await post('plu
 function inputControl(input, existing) {
   const id = 'pi-' + input.id;
   const value = existing ?? input.default ?? '';
-  const labelText = input.label?.['zh-CN'] || input.label?.en || input.id;
-  const help = input.help?.['zh-CN'] || input.help?.en || '';
+  const labelText = l10n(input.label) || input.id;
+  const help = l10n(input.help);
   let control;
   if (input.type === 'bool') control = `<select id="${escAttr(id)}"><option value="true" ${value === true ? 'selected' : ''}>是</option><option value="false" ${value !== true ? 'selected' : ''}>否</option></select>`;
   else if (input.type === 'number') control = `<input id="${escAttr(id)}" class="small" type="number" step="any" value="${escAttr(value)}" ${input.min != null ? `min="${input.min}"` : ''} ${input.max != null ? `max="${input.max}"` : ''}>`;
   else if (input.type === 'select') control = `<select id="${escAttr(id)}">${(input.options || []).map(o => `<option value="${escAttr(o)}" ${o === value ? 'selected' : ''}>${esc(o)}</option>`).join('')}</select>`;
   else if (input.type === 'secret') control = `<input id="${escAttr(id)}" class="wide" type="password" autocomplete="off" value="" ${input.required ? 'required' : ''} placeholder="${escAttr(help)}">`;
   else control = `<input id="${escAttr(id)}" class="wide" value="${escAttr(value)}" ${input.required ? 'required' : ''} placeholder="${escAttr(help)}">`;
-  const search = input.type === 'hf-model' ? `<button type="button" class="secondary" onclick="hfLookupInput('${escAttr(input.id)}')">搜索</button>` : '';
+  const search = input.type === 'hf-model' ? `<button type="button" class="secondary" onclick="hfLookupInput('${escAttr(input.id)}')">搜索</button><button type="button" class="secondary" onclick="hfListFilesInput('${escAttr(input.id)}')">GGUF 文件</button>` : '';
   return `<label title="${escAttr(help)}">${esc(labelText)}${input.required ? ' *' : ''} ${control}</label>${search}`;
 }
 async function openPluginEditor(i) {
@@ -259,7 +313,7 @@ async function openPluginEditor(i) {
   const provision = template.target.kind === 'provision' ? template.target : null;
   const spec = provision || { name: template.plugin + '-' + Math.random().toString(16).slice(2,6), accelerator: info.manifest.provision?.accelerator || 'A100', high_mem: info.manifest.provision?.high_mem || false, min_vram_mib: info.manifest.provision?.min_vram_mib || null, max_attempts: state.defaults?.max_attempts || 3, retry_delay: state.defaults?.retry_delay || 20, on_exhausted: state.defaults?.on_exhausted || 'stop_and_fail', guard: { max_runtime: state.defaults?.max_runtime || null, max_spend_cu: state.defaults?.max_spend_cu || null, min_balance_cu: state.defaults?.min_balance_cu || null, idle_timeout: state.defaults?.idle_timeout || null } };
   const existingOptions = state.runtimes.filter(r => r.on_active_account && r.id.name).map(r => `<option value="${escAttr(r.id.name)}">${esc(r.id.name)} (${esc(r.hardware)})</option>`).join('');
-  document.getElementById('plugin-editor').innerHTML = `<div class="card editor"><h3>运行 ${esc(info.manifest.name?.['zh-CN'] || info.manifest.name?.en || info.manifest.id)}</h3>
+  document.getElementById('plugin-editor').innerHTML = `<div class="card editor"><h3>运行 ${esc(l10n(info.manifest.name) || info.manifest.id)}</h3>
     <h3>输入</h3><div class="row">${info.manifest.inputs.map(input => inputControl(input, template.inputs[input.id])).join('') || '<span class="muted">此插件没有输入。</span>'}</div>
     <h3>目标 runtime</h3><div class="row"><label>模式 <select id="pr-target"><option value="provision" selected>新建 runtime</option><option value="existing">使用现有 runtime</option></select></label><label>现有会话 <select id="pr-existing">${existingOptions}</select></label></div>
     <div class="row"><label>名称 <input id="pr-name" value="${escAttr(spec.name)}"></label><label>硬件 <select id="pr-accelerator">${['NONE','T4','L4','G4','A100','H100','V5E1','V6E1'].map(a => `<option ${a === spec.accelerator ? 'selected' : ''}>${a}</option>`).join('')}</select></label><label>高内存 <select id="pr-high-mem"><option value="false" ${!spec.high_mem ? 'selected' : ''}>否</option><option value="true" ${spec.high_mem ? 'selected' : ''}>是</option></select></label>${field('最低显存 MiB', numInput('pr-vram', spec.min_vram_mib, 'min="0"'))}${field('最长运行秒', numInput('pr-max-runtime', spec.guard?.max_runtime))}${field('最大花费 CU', numInput('pr-max-spend', spec.guard?.max_spend_cu))}${field('空闲停止秒', numInput('pr-idle', spec.guard?.idle_timeout))}<label>失败时停止新会话 <select id="pr-stop-failure"><option value="true" ${template.stop_on_failure ? 'selected' : ''}>是</option><option value="false" ${!template.stop_on_failure ? 'selected' : ''}>否</option></select></label></div>
@@ -304,6 +358,16 @@ function renderHfResults(q, result) {
   document.getElementById('hf-results').innerHTML = `<div class="card"><h3>Hugging Face 搜索：${esc(q)}</h3>${(result || []).map((m, i) => `<div class="row"><button class="secondary" onclick="copyText('${escAttr(m.id || m.repo || '')}')">复制</button><b>${esc(m.id || m.repo || m.modelId || '')}</b><span class="muted">${esc(m.author || '')}</span></div>`).join('') || '<div class="muted">没有结果</div>'}</div>`;
 }
 async function hfSearch() { const q = prompt('搜索模型'); if (!q) return; renderHfResults(q, await api('hf/search?q=' + encodeURIComponent(q) + '&limit=10')); }
+function renderGgufListing(repo, listing) {
+  const variants = (listing?.variants || []).map(v => `<div class="row"><b>${esc(v.quant)}</b><span class="muted">${(Number(v.size) / 1073741824).toFixed(2)} GiB · ${v.files.length} 个文件</span><details><summary>文件</summary><pre>${pretty(v.files)}</pre></details></div>`).join('');
+  const mmproj = (listing?.mmproj || []).map(f => `<div class="muted">mmproj: ${esc(f.path || f.name || JSON.stringify(f))}</div>`).join('');
+  document.getElementById('hf-results').innerHTML = `<div class="card"><h3>GGUF 文件：${esc(repo)}</h3>${variants || '<div class="muted">没有识别到 GGUF 量化文件</div>'}${mmproj}</div>`;
+}
+async function hfListFilesInput(inputId) {
+  const repo = val('pi-' + inputId);
+  if (!repo) throw new Error('先填写 Hugging Face 仓库');
+  renderGgufListing(repo, await api('hf/files?repo=' + encodeURIComponent(repo)));
+}
 async function hfLookupInput(inputId) {
   const q = prompt('搜索 Hugging Face 模型', val('pi-' + inputId));
   if (!q) return;
@@ -312,13 +376,25 @@ async function hfLookupInput(inputId) {
   const first = result?.[0]?.id || result?.[0]?.repo || result?.[0]?.modelId;
   if (first && confirm('使用第一个结果 ' + first + '？')) document.getElementById('pi-' + inputId).value = first;
 }
-async function copyText(text) { await navigator.clipboard.writeText(text); }
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+  const area = document.createElement('textarea');
+  area.value = text;
+  document.body.appendChild(area);
+  area.select();
+  document.execCommand('copy');
+  area.remove();
+}
 async function cancelJob(id) { await post('jobs/' + encodeURIComponent(id) + '/cancel'); }
 
-for (const fn of [probe, installCli, saveDefaults, resetDefaultsForm, checkUpdate, beginLogin, adoptAccount, switchAccount, impact, removeAccount, refreshUsage, guardPoll, provision, stopRuntime, extendRuntime, setAutoStop, cancelAutoStop, fillTunnel, openTunnel, closeTunnel, installPlugin, togglePlugin, removePlugin, openPluginEditor, closePluginEditor, submitPluginRun, setSecret, closeSecretEditor, submitSecret, hfSearch, hfLookupInput, copyText, cancelJob]) {
+for (const fn of [probe, installCli, saveDefaults, resetDefaultsForm, checkUpdate, beginLogin, adoptAccount, switchAccount, impact, removeAccount, refreshUsage, guardPoll, provision, stopRuntime, extendRuntime, setAutoStop, cancelAutoStop, fillTunnel, openTunnel, closeTunnel, installPlugin, togglePlugin, removePlugin, openPluginEditor, closePluginEditor, submitPluginRun, setSecret, closeSecretEditor, submitSecret, hfSearch, hfLookupInput, hfListFilesInput, copyText, cancelJob]) {
   window[fn.name] = (...args) => run(() => fn(...args));
 }
 window.fillTunnel = fillTunnel;
+document.querySelectorAll('#new-name,#new-accelerator,#new-high-mem,#new-vram,#new-max-runtime,#new-max-spend,#new-idle').forEach(el => {
+  el.addEventListener('input', () => state.runtimeEditing = true);
+  el.addEventListener('change', () => state.runtimeEditing = true);
+});
 load();
 setInterval(load, 5000);
 </script>

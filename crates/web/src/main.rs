@@ -21,10 +21,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, Response};
 use axum::routing::{any, get, post};
-use colab_playground_core::accounts::{AccountId, AccountsView, nonce};
+use colab_playground_core::accounts::{Account, AccountId, AccountsView, nonce};
 use colab_playground_core::backend::{
     AccountUsageView, Backend, BackendKind, Events, GuardReport, InstallMethod, LoginFlow,
-    PluginRunSpec, RuntimeRef, RuntimesView, StopOptions, SwitchImpact,
+    PluginRunEvent, PluginRunSpec, RuntimeRef, RuntimesView, StopOptions, SwitchImpact,
 };
 use colab_playground_core::host::ProbeReport;
 use colab_playground_core::mock::{MockBackend, MockConfig};
@@ -32,23 +32,29 @@ use colab_playground_core::paths::write_atomic;
 use colab_playground_core::plugins::{PluginInfo, PluginPreview};
 use colab_playground_core::provision::ProvisionSpec;
 use colab_playground_core::real::{RealBackend, RealConfig};
-use colab_playground_core::tunnel::{TunnelEvent, TunnelId, TunnelInfo, TunnelSpec};
+use colab_playground_core::tunnel::{TunnelEvent, TunnelId, TunnelSpec};
 use colab_playground_core::{CancelToken, Defaults, ErrorKind, Toolchain};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 
 #[derive(Clone)]
 struct AppState {
     backend: Arc<dyn Backend>,
     jobs: JobStore,
-    login: Arc<Mutex<Option<Box<dyn LoginFlow>>>>,
+    login: Arc<Mutex<Option<StoredLogin>>>,
     settings_path: Option<PathBuf>,
     auth_token: Option<String>,
+    proxy_secret: String,
     background: Arc<Mutex<BackgroundStatus>>,
-    plugin_previews: Arc<Mutex<HashMap<String, PluginPreview>>>,
+    plugin_previews: Arc<Mutex<HashMap<String, StoredPluginPreview>>>,
     http: reqwest::Client,
 }
 
 type JobStore = Arc<Mutex<HashMap<String, Job>>>;
+
+const MAX_JOB_EVENTS: usize = 1_000;
+const JOB_LIST_EVENTS: usize = 30;
+const LOGIN_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +81,7 @@ struct JobView {
     kind: String,
     status: JobStatus,
     events: Vec<serde_json::Value>,
+    events_truncated: bool,
     result: Option<serde_json::Value>,
     error: Option<String>,
     created_at: u64,
@@ -228,12 +235,43 @@ where
         .map_err(core_error)
 }
 
-fn job_view(id: &str, job: &Job) -> JobView {
+fn push_job_event(events: &mut Vec<serde_json::Value>, value: serde_json::Value) {
+    if events.len() >= MAX_JOB_EVENTS {
+        let has_marker = events
+            .first()
+            .and_then(|event| event.get("event"))
+            .and_then(|event| event.as_str())
+            == Some("events_skipped");
+        if has_marker {
+            events.remove(1);
+        } else {
+            events.remove(0);
+            events[0] = serde_json::json!({
+                "event": "events_skipped",
+                "message": "older events were dropped after the in-memory event limit"
+            });
+        }
+    }
+    events.push(value);
+}
+
+fn job_view(id: &str, job: &Job, event_limit: Option<usize>) -> JobView {
+    let stored_truncated = job
+        .events
+        .first()
+        .is_some_and(|event| event.get("event").and_then(|v| v.as_str()) == Some("events_skipped"));
+    let events_truncated =
+        stored_truncated || event_limit.is_some_and(|limit| job.events.len() > limit);
+    let events = match event_limit {
+        Some(limit) if job.events.len() > limit => job.events[job.events.len() - limit..].to_vec(),
+        _ => job.events.clone(),
+    };
     JobView {
         id: id.to_owned(),
         kind: job.kind.clone(),
         status: job.status,
-        events: job.events.clone(),
+        events,
+        events_truncated,
         result: job.result.clone(),
         error: job.error.clone(),
         created_at: job
@@ -291,7 +329,7 @@ where
                     .unwrap_or_else(|e| e.into_inner())
                     .get_mut(&event_id)
                 {
-                    job.events.push(value);
+                    push_job_event(&mut job.events, value);
                 }
             }
         });
@@ -335,6 +373,14 @@ fn unix_secs(time: SystemTime) -> u64 {
         .as_secs()
 }
 
+struct ActiveReset(Arc<AtomicBool>);
+
+impl Drop for ActiveReset {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 fn spawn_usage_guard(backend: Arc<dyn Backend>, background: Arc<Mutex<BackgroundStatus>>) {
     let active = Arc::new(AtomicBool::new(false));
     tokio::spawn(async move {
@@ -352,6 +398,7 @@ fn spawn_usage_guard(backend: Arc<dyn Backend>, background: Arc<Mutex<Background
             let poll_background = background.clone();
             let poll_active = active.clone();
             tokio::task::spawn_blocking(move || {
+                let _reset = ActiveReset(poll_active.clone());
                 let cancel = CancelToken::new();
                 let result: colab_playground_core::Result<GuardReport> = (|| {
                     let report = poll_backend.guard_poll(&cancel)?;
@@ -366,14 +413,20 @@ fn spawn_usage_guard(backend: Arc<dyn Backend>, background: Arc<Mutex<Background
                                 .map(|runtime| runtime.account.clone()),
                         )
                         .collect();
-                    let uncovered: Vec<AccountId> = report
-                        .usage
-                        .iter()
-                        .map(|usage| usage.account.clone())
-                        .filter(|account| !covered.contains(account))
-                        .collect();
-                    if !uncovered.is_empty() {
-                        poll_backend.refresh_usage(&uncovered, &cancel)?;
+                    if covered.is_empty() {
+                        // No managed session exists, so guard_poll returned before fetching any
+                        // usage. The idle-account poll still has to happen.
+                        poll_backend.refresh_usage(&[], &cancel)?;
+                    } else {
+                        let uncovered: Vec<AccountId> = report
+                            .usage
+                            .iter()
+                            .map(|usage| usage.account.clone())
+                            .filter(|account| !covered.contains(account))
+                            .collect();
+                        if !uncovered.is_empty() {
+                            poll_backend.refresh_usage(&uncovered, &cancel)?;
+                        }
                     }
                     Ok(report)
                 })();
@@ -389,10 +442,39 @@ fn spawn_usage_guard(backend: Arc<dyn Backend>, background: Arc<Mutex<Background
                     }
                 }
                 drop(status);
-                poll_active.store(false, Ordering::SeqCst);
             });
         }
     });
+}
+
+fn proxy_token(secret: &str, id: TunnelId) -> String {
+    let digest = sha2::Sha256::digest(format!("{secret}:proxy:{}", id.0));
+    digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn valid_proxy_capability(path: &str, secret: &str) -> bool {
+    let mut parts = path.strip_prefix("/proxy/").unwrap_or_default().split('/');
+    let (Some(token), Some(id)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let Ok(id) = id.parse::<u64>().map(TunnelId) else {
+        return false;
+    };
+    token_eq(token, &proxy_token(secret, id))
+}
+
+fn token_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
 }
 
 async fn require_token(
@@ -404,14 +486,16 @@ async fn require_token(
     let Some(expected) = &state.auth_token else {
         return Ok(next.run(request).await);
     };
-    if request.uri().path() == "/" {
+    if request.uri().path() == "/"
+        || valid_proxy_capability(request.uri().path(), &state.proxy_secret)
+    {
         return Ok(next.run(request).await);
     }
     let authorized = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|token| token == expected);
+        .is_some_and(|token| token_eq(token, expected));
     if authorized {
         Ok(next.run(request).await)
     } else {
@@ -475,15 +559,10 @@ async fn accounts(State(state): State<AppState>) -> ApiResult<Json<AccountsView>
         .map(Json)
 }
 
-async fn adopt_account(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    blocking(move || {
-        state
-            .backend
-            .adopt_active_account(&CancelToken::new())
-            .map(|_| ())
-    })
-    .await?;
-    Ok(ok())
+async fn adopt_account(State(state): State<AppState>) -> ApiResult<Json<Account>> {
+    blocking(move || state.backend.adopt_active_account(&CancelToken::new()))
+        .await
+        .map(Json)
 }
 
 #[derive(Serialize)]
@@ -492,10 +571,30 @@ struct LoginStarted {
 }
 
 async fn begin_login(State(state): State<AppState>) -> ApiResult<Json<LoginStarted>> {
+    let stale = {
+        let mut current = state.login.lock().unwrap_or_else(|e| e.into_inner());
+        match current.as_ref() {
+            Some(stored) if stored.started_at.elapsed().unwrap_or_default() >= LOGIN_TTL => {
+                current.take()
+            }
+            Some(_) => {
+                return Err(core_error(colab_playground_core::Error::new(
+                    ErrorKind::AddInProgress,
+                )));
+            }
+            None => None,
+        }
+    };
+    if let Some(stored) = stale {
+        let _ = blocking(move || stored.flow.cancel()).await;
+    }
     let login = state.login.clone();
     let flow = blocking(move || state.backend.begin_add_account(&CancelToken::new())).await?;
     let auth_url = flow.auth_url().to_owned();
-    *login.lock().unwrap_or_else(|e| e.into_inner()) = Some(flow);
+    *login.lock().unwrap_or_else(|e| e.into_inner()) = Some(StoredLogin {
+        started_at: SystemTime::now(),
+        flow,
+    });
     Ok(Json(LoginStarted { auth_url }))
 }
 
@@ -508,25 +607,29 @@ async fn submit_login(
     State(state): State<AppState>,
     Json(body): Json<LoginCode>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let flow = state
+    let stored = state
         .login
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or_else(|| bad_request("no login is in progress"))?;
-    blocking(move || flow.submit_code(&body.code, &CancelToken::new()))
+    if stored.started_at.elapsed().unwrap_or_default() >= LOGIN_TTL {
+        let _ = blocking(move || stored.flow.cancel()).await;
+        return Err(bad_request("login expired; start again"));
+    }
+    blocking(move || stored.flow.submit_code(&body.code, &CancelToken::new()))
         .await
         .map(|account| Json(serde_json::to_value(account).unwrap_or_default()))
 }
 
 async fn cancel_login(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    let flow = state
+    let stored = state
         .login
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or_else(|| bad_request("no login is in progress"))?;
-    blocking(move || flow.cancel()).await?;
+    blocking(move || stored.flow.cancel()).await?;
     Ok(ok())
 }
 
@@ -650,10 +753,24 @@ async fn guard_poll(State(state): State<AppState>) -> ApiResult<Json<serde_json:
 
 // ---- tunnels
 
-async fn tunnels(State(state): State<AppState>) -> ApiResult<Json<Vec<TunnelInfo>>> {
-    blocking(move || Ok(state.backend.tunnels()))
-        .await
-        .map(Json)
+async fn tunnels(State(state): State<AppState>) -> ApiResult<Json<Vec<serde_json::Value>>> {
+    let secret = state.proxy_secret.clone();
+    let tunnels = blocking(move || Ok(state.backend.tunnels())).await?;
+    Ok(Json(
+        tunnels
+            .into_iter()
+            .map(|tunnel| {
+                let mut value = serde_json::to_value(&tunnel).unwrap_or_default();
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "proxy_token".to_owned(),
+                        serde_json::Value::String(proxy_token(&secret, tunnel.id)),
+                    );
+                }
+                value
+            })
+            .collect(),
+    ))
 }
 
 async fn open_tunnel(
@@ -700,10 +817,10 @@ async fn run_plugin(
     Json(spec): Json<PluginRunSpec>,
 ) -> ApiResult<Json<JobStarted>> {
     let id = spawn_job(&state.jobs, "plugin-run", move |events, cancel| {
-        let outcome = state.backend.run_plugin(spec, events, &cancel)?;
+        let outcome = state.backend.run_plugin(spec, events.clone(), &cancel)?;
         let (tunnel_events, _tunnel_receiver) = channel::<TunnelEvent>();
         for endpoint in &outcome.endpoints {
-            let _ = state.backend.open_tunnel(
+            let result = state.backend.open_tunnel(
                 TunnelSpec {
                     account: outcome.account.clone(),
                     session: outcome.session.clone(),
@@ -713,6 +830,17 @@ async fn run_plugin(
                 },
                 tunnel_events.clone(),
             );
+            let line = match result {
+                Ok(tunnel) => format!(
+                    "endpoint {} is forwarded as 127.0.0.1:{} (tunnel {})",
+                    endpoint.id, endpoint.remote_port, tunnel.0
+                ),
+                Err(error) => format!(
+                    "endpoint {} could not be forwarded automatically: {error}",
+                    endpoint.id
+                ),
+            };
+            let _ = events.send(PluginRunEvent::Log { lines: vec![line] });
         }
         Ok(outcome)
     });
@@ -838,20 +966,85 @@ async fn provision_template(State(state): State<AppState>) -> Json<ProvisionSpec
     Json(defaults.provision_spec(name))
 }
 
-#[derive(Serialize)]
-struct PreviewStarted {
-    id: String,
+struct StoredPluginPreview {
+    created_at: SystemTime,
     preview: PluginPreview,
 }
 
+struct StoredLogin {
+    started_at: SystemTime,
+    flow: Box<dyn LoginFlow>,
+}
+
+#[derive(Serialize)]
+struct PreviewStarted {
+    id: String,
+    preview: serde_json::Value,
+}
+
+fn preview_view(preview: &PluginPreview) -> serde_json::Value {
+    let mut value = serde_json::to_value(preview).unwrap_or_default();
+    if let Some(object) = value.as_object_mut() {
+        object.remove("staged_dir");
+    }
+    value
+}
+
+fn cleanup_previews(state: &AppState) {
+    let cutoff = SystemTime::now() - Duration::from_secs(15 * 60);
+    let expired: Vec<PluginPreview> = {
+        let mut previews = state
+            .plugin_previews
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<String> = previews
+            .iter()
+            .filter(|(_, stored)| stored.created_at < cutoff)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| previews.remove(&id).map(|stored| stored.preview))
+            .collect()
+    };
+    for preview in expired {
+        state.backend.discard_plugin_preview(&preview);
+    }
+}
+
+fn spawn_preview_cleanup(state: AppState) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            cleanup_previews(&state);
+        }
+    });
+}
+
 fn store_preview(state: &AppState, preview: PluginPreview) -> PreviewStarted {
-    let id = format!("preview-{}", &nonce()[..8]);
-    state
+    cleanup_previews(state);
+    let mut previews = state
         .plugin_previews
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(id.clone(), preview.clone());
-    PreviewStarted { id, preview }
+        .unwrap_or_else(|e| e.into_inner());
+    let id = loop {
+        let candidate = format!("preview-{}", &nonce()[..8]);
+        if !previews.contains_key(&candidate) {
+            break candidate;
+        }
+    };
+    previews.insert(
+        id.clone(),
+        StoredPluginPreview {
+            created_at: SystemTime::now(),
+            preview: preview.clone(),
+        },
+    );
+    drop(previews);
+    PreviewStarted {
+        id,
+        preview: preview_view(&preview),
+    }
 }
 
 async fn preview_plugin_git(
@@ -884,7 +1077,8 @@ async fn install_preview(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id)
-        .ok_or_else(|| not_found("plugin preview not found"))?;
+        .ok_or_else(|| not_found("plugin preview not found"))?
+        .preview;
     blocking(move || state.backend.install_plugin(&preview))
         .await
         .map(Json)
@@ -899,7 +1093,8 @@ async fn discard_preview(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id)
-        .ok_or_else(|| not_found("plugin preview not found"))?;
+        .ok_or_else(|| not_found("plugin preview not found"))?
+        .preview;
     blocking(move || {
         state.backend.discard_plugin_preview(&preview);
         Ok(())
@@ -917,15 +1112,44 @@ fn header_allowed(name: &axum::http::HeaderName) -> bool {
             | "host"
             | "content-length"
             | "transfer-encoding"
+            | "keep-alive"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "upgrade"
             | "authorization"
             | "cookie"
             | ENDPOINT_AUTHORIZATION
     )
 }
 
+fn rewritten_location(location: &str, local_port: u16) -> Option<String> {
+    let root_relative = if location.starts_with('/') && !location.starts_with("//") {
+        Some(location.to_owned())
+    } else {
+        [
+            format!("http://127.0.0.1:{local_port}"),
+            format!("http://localhost:{local_port}"),
+            format!("http://[::1]:{local_port}"),
+        ]
+        .iter()
+        .find_map(|prefix| {
+            location.strip_prefix(prefix).and_then(|rest| {
+                (rest.is_empty() || rest.starts_with(['/', '?', '#'])).then(|| rest.to_owned())
+            })
+        })
+    }?;
+    if root_relative.is_empty() {
+        Some("./".to_owned())
+    } else {
+        Some(format!(".{root_relative}"))
+    }
+}
+
 async fn proxy_tunnel_request(
     state: AppState,
     id: TunnelId,
+    token: &str,
     path: &str,
     request: Request,
 ) -> Result<Response, StatusCode> {
@@ -935,6 +1159,13 @@ async fn proxy_tunnel_request(
         .into_iter()
         .find(|tunnel| tunnel.id == id && !tunnel.state.is_terminal())
         .ok_or(StatusCode::NOT_FOUND)?;
+    let raw_prefix = format!("/proxy/{}/{}", token, id.0);
+    let raw_path = request
+        .uri()
+        .path()
+        .strip_prefix(&raw_prefix)
+        .unwrap_or(path)
+        .trim_start_matches('/');
     let query = request
         .uri()
         .query()
@@ -942,9 +1173,7 @@ async fn proxy_tunnel_request(
         .unwrap_or_default();
     let url = format!(
         "http://127.0.0.1:{}/{}{}",
-        tunnel.spec.local_port,
-        path.trim_start_matches('/'),
-        query
+        tunnel.spec.local_port, raw_path, query
     );
     let method = request.method().clone();
     let headers = request.headers().clone();
@@ -962,9 +1191,18 @@ async fn proxy_tunnel_request(
     let response = upstream.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
     let mut builder = Response::builder().status(response.status());
     for (name, value) in response.headers() {
-        if header_allowed(name) {
-            builder = builder.header(name, value);
+        if !header_allowed(name) {
+            continue;
         }
+        if name == axum::http::header::LOCATION
+            && let Ok(location) = value.to_str()
+            && let Some(rewritten) = rewritten_location(location, tunnel.spec.local_port)
+            && let Ok(rewritten) = axum::http::HeaderValue::from_str(&rewritten)
+        {
+            builder = builder.header(name, rewritten);
+            continue;
+        }
+        builder = builder.header(name, value);
     }
     builder
         .body(Body::from_stream(response.bytes_stream()))
@@ -973,31 +1211,35 @@ async fn proxy_tunnel_request(
 
 async fn proxy_tunnel_root(
     State(state): State<AppState>,
-    Path(id): Path<TunnelId>,
+    Path((_token, id)): Path<(String, TunnelId)>,
     request: Request,
 ) -> Result<Response, StatusCode> {
-    proxy_tunnel_request(state, id, "", request).await
+    proxy_tunnel_request(state, id, &_token, "", request).await
 }
 
 async fn proxy_tunnel_path(
     State(state): State<AppState>,
-    Path((id, path)): Path<(TunnelId, String)>,
+    Path((_token, id, path)): Path<(String, TunnelId, String)>,
     request: Request,
 ) -> Result<Response, StatusCode> {
-    proxy_tunnel_request(state, id, &path, request).await
+    proxy_tunnel_request(state, id, &_token, &path, request).await
 }
 
 // ---- jobs and update check
 
 async fn jobs(State(state): State<AppState>) -> Json<Vec<JobView>> {
     let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
-    Json(jobs.iter().map(|(id, job)| job_view(id, job)).collect())
+    Json(
+        jobs.iter()
+            .map(|(id, job)| job_view(id, job, Some(JOB_LIST_EVENTS)))
+            .collect(),
+    )
 }
 
 async fn job(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<JobView>> {
     let jobs = state.jobs.lock().unwrap_or_else(|e| e.into_inner());
     let job = jobs.get(&id).ok_or_else(|| not_found("job not found"))?;
-    Ok(Json(job_view(&id, job)))
+    Ok(Json(job_view(&id, job, None)))
 }
 
 async fn cancel_job(
@@ -1019,7 +1261,16 @@ const INDEX: &str = include_str!("../static/index.html");
 
 async fn index() -> impl axum::response::IntoResponse {
     (
-        [(axum::http::header::CACHE_CONTROL, "no-cache")],
+        [
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+            (axum::http::header::REFERRER_POLICY, "no-referrer"),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'",
+            ),
+        ],
         Html(INDEX),
     )
 }
@@ -1090,8 +1341,8 @@ fn build_app(state: AppState) -> Router {
         .route("/api/tunnels", get(tunnels))
         .route("/api/tunnels/open", post(open_tunnel))
         .route("/api/tunnels/close", post(close_tunnel))
-        .route("/proxy/{id}", any(proxy_tunnel_root))
-        .route("/proxy/{id}/{*path}", any(proxy_tunnel_path))
+        .route("/proxy/{token}/{id}", any(proxy_tunnel_root))
+        .route("/proxy/{token}/{id}/{*path}", any(proxy_tunnel_path))
         .route("/api/plugins", get(plugins))
         .route("/api/plugins/template/{id}", get(plugin_template))
         .route("/api/plugins/run", post(run_plugin))
@@ -1183,16 +1434,25 @@ async fn main() {
     let background = Arc::new(Mutex::new(BackgroundStatus::default()));
     spawn_usage_guard(backend.clone(), background.clone());
     let auth_configured = auth_token.is_some();
-    let app = build_app(AppState {
+    let app_state = AppState {
         backend,
         jobs: Arc::new(Mutex::new(HashMap::new())),
         login: Arc::new(Mutex::new(None)),
         settings_path: settings_file,
         auth_token,
+        proxy_secret: format!("{}{}", nonce(), nonce()),
         background,
         plugin_previews: Arc::new(Mutex::new(HashMap::new())),
-        http: reqwest::Client::new(),
-    });
+        http: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|error| {
+                eprintln!("failed to initialise HTTP client: {error}");
+                std::process::exit(1);
+            }),
+    };
+    spawn_preview_cleanup(app_state.clone());
+    let app = build_app(app_state);
     let address: SocketAddr = listen.parse().unwrap_or_else(|error| {
         eprintln!("invalid listen address {listen:?}: {error}");
         std::process::exit(2);
@@ -1270,5 +1530,61 @@ mod tests {
         assert!(header_allowed(&axum::http::HeaderName::from_static(
             "content-type"
         )));
+    }
+
+    #[test]
+    fn bearer_comparison_does_not_short_circuit_on_content() {
+        assert!(token_eq("same-token", "same-token"));
+        assert!(!token_eq("same-token", "samf-token"));
+        assert!(!token_eq("same-token", "same-token-longer"));
+    }
+
+    #[test]
+    fn proxy_capability_is_tunnel_scoped() {
+        let secret = "server-secret";
+        let token = proxy_token(secret, TunnelId(7));
+        assert!(valid_proxy_capability(
+            &format!("/proxy/{token}/7/v1/models"),
+            secret
+        ));
+        assert!(!valid_proxy_capability(
+            &format!("/proxy/{token}/8/v1/models"),
+            secret
+        ));
+        assert!(!valid_proxy_capability("/proxy/bad/7/v1/models", secret));
+    }
+
+    #[test]
+    fn job_event_cap_keeps_a_marker_and_recent_events() {
+        let mut events = Vec::new();
+        for n in 0..(MAX_JOB_EVENTS + 3) {
+            push_job_event(&mut events, serde_json::json!({ "event": "log", "n": n }));
+        }
+        assert_eq!(events.len(), MAX_JOB_EVENTS);
+        assert_eq!(
+            events[0].get("event").and_then(|v| v.as_str()),
+            Some("events_skipped")
+        );
+        assert_eq!(
+            events
+                .last()
+                .and_then(|v| v.get("n"))
+                .and_then(|v| v.as_u64()),
+            Some((MAX_JOB_EVENTS + 2) as u64)
+        );
+    }
+    #[test]
+    fn proxy_root_redirects_stay_inside_the_tunnel_prefix() {
+        assert_eq!(rewritten_location("/v1", 7860).as_deref(), Some("./v1"));
+        assert_eq!(
+            rewritten_location("http://127.0.0.1:7860/auth?next=/", 7860).as_deref(),
+            Some("./auth?next=/")
+        );
+        assert_eq!(rewritten_location("https://example.com/x", 7860), None);
+        assert_eq!(rewritten_location("//example.com/x", 7860), None);
+        assert_eq!(
+            rewritten_location("http://127.0.0.1:7860@example.com/x", 7860),
+            None
+        );
     }
 }
